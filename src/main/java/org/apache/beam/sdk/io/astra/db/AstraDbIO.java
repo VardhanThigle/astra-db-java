@@ -27,8 +27,12 @@ import org.apache.beam.sdk.coders.SerializableCoder;
 import org.apache.beam.sdk.io.astra.db.mapping.AstraDbMapper;
 import org.apache.beam.sdk.io.astra.db.transforms.split.AstraSplitFn;
 import org.apache.beam.sdk.io.astra.db.transforms.split.RingRange;
+import org.apache.beam.sdk.io.astra.ratelimiter.AstraDBPerThreadRateLimiter;
+import org.apache.beam.sdk.io.astra.ratelimiter.AstraDBPerThreadRateLimiterFn;
+import org.apache.beam.sdk.io.astra.ratelimiter.AstraDbRateLimiter;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.ValueProvider;
+import org.apache.beam.sdk.options.ValueProvider.StaticValueProvider;
 import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.PTransform;
@@ -140,6 +144,8 @@ public class AstraDbIO {
     abstract @Nullable Class<T> entity();
 
     abstract @Nullable Coder<T> coder();
+
+    abstract @Nullable ValueProvider<AstraDbRateLimiter<Read<T>>> rateLimiter();
 
     /**
      * Expose split count.
@@ -380,6 +386,35 @@ public class AstraDbIO {
     }
 
     /**
+     * Specify a PTransform to RateLimit to read partitions.
+     * @param rateLimiter - PTransform whose output is same as input after the partitions can be read.
+     * @return
+     */
+    public Read<T> withRateLimiter(AstraDbRateLimiter<Read<T>> rateLimiter) {
+      checkArgument(rateLimiter != null, "Ratelimiter can not be null");
+      return withRateLimiter(StaticValueProvider.of(rateLimiter));
+    }
+
+    /**
+     * Specify a PTransform to RateLimit to read partitions.
+     * @param rateLimiter - PTransform whose output is same as input after the partitions can be read.
+     * @return
+     */
+    public Read<T> withRateLimiter(ValueProvider<AstraDbRateLimiter<Read<T>>> rateLimiter) {
+      checkArgument(rateLimiter != null, "Ratelimiter can not be null");
+      return builder().setRateLimiter(rateLimiter).build();
+    }
+
+    /**
+     * Adds a very simple per doFn rate limit to read partitions.
+     * @param rateLimiterPerFnPerSecond
+     * @return
+     */
+    public Read<T> withRateLimiter(Double rateLimiterPerFnPerSecond) {
+      return withRateLimiter(AstraDBPerThreadRateLimiter.create(rateLimiterPerFnPerSecond));
+    }
+
+    /**
      * Read function to start pipeline.
      * @param input
      *    starter for the pipeline
@@ -395,10 +430,12 @@ public class AstraDbIO {
       checkArgument(coder() != null, "withCoder() is required");
       checkArgument(secureConnectBundle() != null,"secure connect bundle is required");
       checkArgument(mapperFactoryFn() != null, "withMapperFactoryFn() is required");
-      return input
-              .apply(Create.of(this))
-              .apply("Create Splits", ParDo.of(new AstraSplitFn<T>()))
-              .setCoder(SerializableCoder.of(new TypeDescriptor<Read<T>>() {}))
+      PCollection<Read<T>> splits = input
+          .apply(Create.of(this))
+          .apply("Create Splits", ParDo.of(new AstraSplitFn<T>()))
+          .setCoder(SerializableCoder.of(new TypeDescriptor<Read<T>>() {}));
+      PCollection<Read<T>> maybeRateLimited = (rateLimiter().get() == null)? splits : splits.apply(rateLimiter().get());
+      return maybeRateLimited
               .apply("ReadAll", AstraDbIO.<T>readAll().withCoder(coder()));
     }
 
@@ -420,6 +457,8 @@ public class AstraDbIO {
       abstract Optional<Class<T>> entity();
 
       abstract Builder<T> setCoder(Coder<T> coder);
+
+      public abstract Builder<T> setRateLimiter(ValueProvider<AstraDbRateLimiter<Read<T>>> value);
 
       abstract Builder<T> setMinNumberOfSplits(ValueProvider<Integer> minNumberOfSplits);
 
